@@ -9,6 +9,11 @@ voxcpm-tts-server.exe / voxcpm-tts-server.dll / VoxCpm.dll
     VoxCPM（OpenBMB, Apache License 2.0, https://github.com/OpenBMB/VoxCPM）の推論部分の C# 移植です。
     一部は Irodori-TTS-csharp（Aratako, MIT License）に由来します（NOTICE.txt に対象と全文があります）。
 
+engine_manifest.json / engine_manifest_assets\ / README.txt / 声フォルダを開く.cmd（VOICEVOX 用の VVPP のみ）
+    VoxCPM-csharp                        Apache License 2.0   LICENSE.txt, NOTICE.txt
+    VOICEVOX 互換エンジンのマニフェスト・アイコン・利用規約・説明です。VOICEVOX 互換の API（voxcpm-tts-server.dll に
+    含まれます）は Irodori-TTS-csharp（MIT License）に由来します。VOICEVOX 本体のコードは含みません。
+
 voices\*.wav / voices\*.txt（男声1〜4・女声1〜4・子供1〜4・英語・韓国語・タイ語・ベトナム語の既定の声）
     VoxCPM2 の声の設計（参照音声なし、説明文とシードは voices\README.txt）で生成した音声と、その読み上げ文です。
     実在の人物の録音は含みません。VoxCPM-csharp と同じ Apache License 2.0 で配布します。

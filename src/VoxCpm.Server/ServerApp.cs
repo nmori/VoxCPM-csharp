@@ -13,6 +13,12 @@ public sealed class ServerOptions
     public int Port { get; init; } = 8090;
     public string ModelName { get; init; } = "voxcpm-tts";
     public string? ApiKey { get; init; }
+    /// <summary>
+    /// Host names the server answers besides IP addresses, localhost, the name it listens on (<see cref="Host"/>)
+    /// and this PC's name; "*" answers any. Guards against DNS rebinding: a page whose own name was made to point at
+    /// this PC would otherwise be the server's "own" origin.
+    /// </summary>
+    public IReadOnlyList<string> AllowedHosts { get; init; } = [];
     public string? DefaultVoice { get; init; }
     public bool AllowNoRef { get; init; } = true;
     public string VoicesDir { get; init; } = "voices";
@@ -25,6 +31,34 @@ public sealed class ServerOptions
     public int? FirstSentenceChunkMinChars { get; init; }
     /// <summary>Server defaults of the speech options, used when neither the request nor the voice sets them.</summary>
     public JsonObject? Defaults { get; init; }
+    /// <summary>Serve the VOICEVOX ENGINE compatible API as well (<c>--voicevox</c>; null: off).</summary>
+    public Voicevox.VoicevoxOptions? Voicevox { get; init; }
+}
+
+/// <summary>
+/// The engine while the model is still loading (and on first start downloading): the server answers at once (e.g.
+/// VOICEVOX's start-up check, which gives an engine about 100 s), and a synthesis waits for the load. A load failure
+/// is thrown to each synthesis.
+/// </summary>
+public sealed class PendingEngine(Task<ISpeechEngine> loading, string name, int sampleRate) : ISpeechEngine
+{
+    public Task<ISpeechEngine> Loading => loading;
+    public bool IsReady => loading.IsCompletedSuccessfully;
+
+    /// <summary>"loading", "loaded" or "failed".</summary>
+    public string Status => loading.IsCompletedSuccessfully ? "loaded" : loading.IsCompleted ? "failed" : "loading";
+
+    public string? Error => loading.IsFaulted ? loading.Exception?.GetBaseException().Message : null;
+    public string Description => IsReady ? loading.Result.Description : $"{name} ({Status})";
+    public int SampleRate => IsReady ? loading.Result.SampleRate : sampleRate;
+
+    public EngineResult Synthesize(EngineRequest request, Action<float[]>? onChunk, CancellationToken cancellationToken) =>
+        loading.WaitAsync(cancellationToken).GetAwaiter().GetResult().Synthesize(request, onChunk, cancellationToken);
+
+    public void Prepare(EngineRequest request)
+    {
+        if (IsReady) loading.Result.Prepare(request);
+    }
 }
 
 /// <summary>
@@ -76,6 +110,29 @@ public static class ServerApp
         return SpeechChunker.Split(input, minChars, firstMin);
     }
 
+    /// <summary>
+    /// Whether the server answers a request addressed to <paramref name="host"/>: an IP address, localhost, the name it
+    /// listens on, this PC's name, or one of <see cref="ServerOptions.AllowedHosts"/>. Any other name can only come from
+    /// a name that someone made point at this PC (DNS rebinding), so a web page of that name cannot pass as the server's.
+    /// </summary>
+    internal static bool IsAllowedHost(HostString host, ServerOptions o)
+    {
+        if (!host.HasValue) return true;   // HTTP/1.0 without Host: not a browser
+        string name = host.Host.Trim('[', ']').TrimEnd('.');
+        if (System.Net.IPAddress.TryParse(name, out _)) return true;
+        bool Is(string other) => string.Equals(name, other, StringComparison.OrdinalIgnoreCase);
+        return Is("localhost") || name.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)
+            || Is(o.Host) || Is(Environment.MachineName) || Is(Environment.MachineName + ".local")
+            || o.AllowedHosts.Any(h => h == "*" || Is(h));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="origin"/> is the origin of the server itself as the request addressed it (the Host was
+    /// checked by <see cref="IsAllowedHost"/> first).
+    /// </summary>
+    internal static bool IsSameOrigin(HttpRequest request, string origin) =>
+        string.Equals(origin, $"{request.Scheme}://{request.Host.Value}", StringComparison.OrdinalIgnoreCase);
+
     public static WebApplication Build(ServerOptions o, ISpeechEngine engine)
     {
         var voices = new VoiceStore(o.VoicesDir, o.AllowNoRef);
@@ -103,10 +160,44 @@ public static class ServerApp
             }
         });
 
+        // Only names of this server (see IsAllowedHost): checked before the origin, which is compared with the Host.
         app.Use(async (ctx, next) =>
         {
-            if (o.ApiKey is not null && ctx.Request.Path.StartsWithSegments("/v1")
-                && ctx.Request.Headers.Authorization.ToString() != $"Bearer {o.ApiKey}")
+            if (!IsAllowedHost(ctx.Request.Host, o))
+            {
+                await Error(403, $"Host '{ctx.Request.Host}' is not allowed (add it with --allowed-hosts).", "permission_error").ExecuteAsync(ctx);
+                return;
+            }
+            await next(ctx);
+        });
+
+        // A web page on another site may not use this server through the visitor's browser. Browsers send Origin with
+        // every cross-origin request, also with the "simple" ones they send without asking first (a form, or a fetch
+        // with text/plain), which would still run a synthesis even though the page cannot read the answer. Allowed:
+        // the server's own pages (the settings page), and with --voicevox the editor and pages on this PC. Programs
+        // other than browsers (Speech.dll) send no Origin and are not affected.
+        app.Use(async (ctx, next) =>
+        {
+            string origin = ctx.Request.Headers.Origin.ToString();
+            if (origin.Length > 0 && !IsSameOrigin(ctx.Request, origin) && !(o.Voicevox is not null && Voicevox.VoicevoxApi.IsAllowedOrigin(origin)))
+            {
+                await Error(403, $"Requests from origin '{origin}' are not allowed.", "permission_error").ExecuteAsync(ctx);
+                return;
+            }
+            await next(ctx);
+        });
+
+        // Before the API key check: a browser asks first (CORS preflight) without the key.
+        if (o.Voicevox is not null) Voicevox.VoicevoxApi.UseCors(app);
+
+        // Bearer auth when an API key is configured: /v1/*, and with --voicevox the VOICEVOX ENGINE API too (everything
+        // but the root page, the settings page and /health; the settings page's own calls need the key).
+        app.Use(async (ctx, next) =>
+        {
+            var path = ctx.Request.Path;
+            bool needsKey = path.StartsWithSegments("/v1")
+                || (o.Voicevox is not null && path != "/" && path != "/setting" && !path.StartsWithSegments("/health"));
+            if (o.ApiKey is not null && needsKey && ctx.Request.Headers.Authorization.ToString() != $"Bearer {o.ApiKey}")
             {
                 await Error(401, "Invalid or missing API key.", "authentication_error").ExecuteAsync(ctx);
                 return;
@@ -122,6 +213,9 @@ public static class ServerApp
             ["status"] = "ok",
             ["model"] = o.ModelName,
             ["backend"] = engine.Description,
+            // "loading" / "failed" while the model loads behind the open port (--voicevox); else "loaded".
+            ["model_status"] = engine is PendingEngine pending ? pending.Status : "loaded",
+            ["model_error"] = (engine as PendingEngine)?.Error,
             ["sample_rate"] = engine.SampleRate,
             ["voices_dir"] = voices.DirectoryPath,
             ["default_voice"] = o.DefaultVoice,
@@ -360,6 +454,8 @@ public static class ServerApp
             }
             return Results.Empty;
         }
+
+        if (o.Voicevox is { } vv) Voicevox.VoicevoxApi.Map(app, o, vv, voices, engine);
 
         app.MapFallback(() => Error(404, "Not found."));
         return app;

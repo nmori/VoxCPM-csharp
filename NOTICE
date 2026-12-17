@@ -16,7 +16,11 @@ header:
   src/VoxCpm/Text/TokenizerNormalizers.cs,
   src/VoxCpm.Server/AudioFormats.cs, src/VoxCpm.Server/Program.cs,
   src/VoxCpm.Server/ServerApp.cs, src/VoxCpm.Server/SpeechChunker.cs,
-  src/VoxCpm.Server/SpeechOptions.cs, src/VoxCpm.Server/VoiceStore.cs
+  src/VoxCpm.Server/SpeechOptions.cs, src/VoxCpm.Server/VoiceStore.cs,
+  src/VoxCpm.Server/Voicevox/* (the VOICEVOX ENGINE compatible API and its
+  settings page), tests/VoxCpm.Server.Tests/VoicevoxApiTests.cs,
+  tests/VoxCpm.Server.Tests/VoicevoxSettingsTests.cs,
+  for-voicevox/build-vvpp.ps1
 
   MIT License
   Copyright (c) 2026 Aratako
