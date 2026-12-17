@@ -60,7 +60,8 @@ public sealed class TestServer : IAsyncDisposable
     }
 
     public static async Task<TestServer> StartAsync(Action<string>? prepareVoices = null, string? apiKey = null, string? defaultVoice = null,
-        bool allowNoRef = true, JsonObject? defaults = null)
+        bool allowNoRef = true, JsonObject? defaults = null, Voicevox.VoicevoxOptions? voicevox = null, ISpeechEngine? mainEngine = null,
+        IReadOnlyList<string>? allowedHosts = null)
     {
         var dir = Path.Combine(Path.GetTempPath(), "voxcpm-server-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -76,21 +77,26 @@ public sealed class TestServer : IAsyncDisposable
             VoicesDir = dir,
             Log = _ => { },
             Defaults = defaults,
-        }, engine);
+            Voicevox = voicevox,
+            AllowedHosts = allowedHosts ?? [],
+        }, mainEngine ?? engine);
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
         return new TestServer(app, dir, address, engine);
     }
 
-    public Task<HttpResponseMessage> SpeechAsync(JsonObject body, string? bearer = null)
+    public Task<HttpResponseMessage> PostJsonAsync(string path, string json, string? bearer = null)
     {
-        var req = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+        var req = new HttpRequestMessage(HttpMethod.Post, path)
         {
-            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+            Content = new StringContent(json, Encoding.UTF8, "application/json"),
         };
         if (bearer is not null) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
         return Client.SendAsync(req);
     }
+
+    public Task<HttpResponseMessage> SpeechAsync(JsonObject body, string? bearer = null) =>
+        PostJsonAsync("/v1/audio/speech", body.ToJsonString(), bearer);
 
     public async ValueTask DisposeAsync()
     {

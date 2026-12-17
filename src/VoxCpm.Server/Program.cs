@@ -1,9 +1,11 @@
 // Derived from Irodori-TTS-csharp (MIT License, Copyright (c) 2026 Aratako). See NOTICE.
 using System.Globalization;
+using System.Reflection;
 using System.Text.Json.Nodes;
 using TorchSharp;
 using VoxCpm;
 using VoxCpm.Server;
+using VoxCpm.Server.Voicevox;
 
 var opts = Args.Parse(args);
 if (opts.ContainsKey("help") || opts.ContainsKey("h"))
@@ -13,6 +15,12 @@ if (opts.ContainsKey("help") || opts.ContainsKey("h"))
 }
 string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } e ? e.Trim() : null;
 string? Opt(string key, string env) => Args.Str(opts, key) ?? Env(env);
+
+// VOICEVOX (--voicevox): the VOICEVOX editor starts the engine with "--host <H> --port <P>", plus "--use_gpu" in its
+// GPU mode, and reads its output as UTF-8 (VV_OUTPUT_LOG_UTF8=1).
+bool voicevox = opts.ContainsKey("voicevox");
+bool useGpu = opts.ContainsKey("use_gpu");
+if (voicevox && Console.IsOutputRedirected) Console.OutputEncoding = new System.Text.UTF8Encoding(false);
 
 // Started without a console (e.g. by Speech.dll): write the log to a file instead.
 if (Args.Str(opts, "log-file") is string logFile)
@@ -46,23 +54,55 @@ if (Args.Str(opts, "parent-pid") is string parentPidText)
     }
 }
 
+// --model-device / --model-precision: the names the Irodori launcher (Speech.dll) passes. The command line comes
+// before the environment (VOXCPM_DEVICE / VOXCPM_PRECISION, which PlayEngine sets from the user's choice), so a
+// --device written in the launcher's serverArgs still wins. "auto" counts as not given.
+static string? Given(string? value) => value is null || value.Equals("auto", StringComparison.OrdinalIgnoreCase) ? null : value;
+string? deviceGiven = Given(Args.Str(opts, "device") ?? Args.Str(opts, "model-device") ?? Env("VOXCPM_DEVICE"));
+string? precisionGiven = Given(Args.Str(opts, "precision") ?? Args.Str(opts, "model-precision") ?? Env("VOXCPM_PRECISION"));
+string? quantizeGiven = Given(Opt("quantize", "VOXCPM_QUANTIZE"));
+string device = deviceGiven ?? "auto", precision = precisionGiven ?? "auto", quantize = quantizeGiven ?? "auto";
+
+// The engine's settings for VOICEVOX (its settings page, GET /setting): the quality applies to each synthesis, the
+// rest to how the model loads, here before it loads. VOICEVOX's CPU mode keeps the model on the CPU.
+VoicevoxSettingsStore? voicevoxSettings = null;
+List<string> voicevoxNotes = [];
+if (voicevox)
+{
+    voicevoxSettings = new(Path.Combine(VoicevoxDataDir(), "voicevox-settings.json"));
+    if (voicevoxSettings.LoadError is string loadError) Console.WriteLine($"[voicevox] {loadError}");
+    var choice = VoicevoxStartup.Apply(voicevoxSettings.Running, useGpu, deviceGiven, precisionGiven, quantizeGiven);
+    (device, precision, quantize, voicevoxNotes) = (choice.Device, choice.Precision, choice.Quantize, choice.Notes);
+    Console.WriteLine($"[voicevox] settings {voicevoxSettings.Running.ToJson().ToJsonString()} ({voicevoxSettings.FilePath})");
+    foreach (var note in voicevoxNotes) Console.WriteLine($"[voicevox] {note}");
+}
+
 ServerOptions options;
 try
 {
     options = new ServerOptions
     {
         Host = Opt("host", "VOXCPM_HOST") ?? "127.0.0.1",
-        Port = int.Parse(Opt("port", "VOXCPM_PORT") ?? "8090", CultureInfo.InvariantCulture),
+        Port = int.Parse(Opt("port", "VOXCPM_PORT") ?? (voicevox ? "50131" : "8090"), CultureInfo.InvariantCulture),
         ModelName = Opt("model-name", "VOXCPM_MODEL_NAME") ?? "voxcpm-tts",
         ApiKey = Opt("api-key", "VOXCPM_API_KEY"),
+        AllowedHosts = (Opt("allowed-hosts", "VOXCPM_ALLOWED_HOSTS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
         DefaultVoice = Opt("default-voice", "VOXCPM_DEFAULT_VOICE"),
         AllowNoRef = !(Opt("allow-no-ref-voice", "VOXCPM_ALLOW_NO_REF_VOICE") ?? "true").Equals("false", StringComparison.OrdinalIgnoreCase),
-        VoicesDir = Opt("voices-dir", "VOXCPM_VOICES_DIR") ?? Path.Combine(AppContext.BaseDirectory, "voices"),
+        VoicesDir = Opt("voices-dir", "VOXCPM_VOICES_DIR") ?? (voicevox ? VoicevoxVoicesDir() : Path.Combine(AppContext.BaseDirectory, "voices")),
         ChunkingEnabled = !(Opt("chunking", "VOXCPM_CHUNKING") ?? "true").Equals("false", StringComparison.OrdinalIgnoreCase),
         ChunkMinChars = int.Parse(Opt("chunk-min-chars", "VOXCPM_CHUNK_MIN_CHARS") ?? "80", CultureInfo.InvariantCulture),
         FirstSentenceChunkMinChars = Opt("first-sentence-chunk-min-chars", "VOXCPM_FIRST_SENTENCE_CHUNK_MIN_CHARS") is string fs
             ? int.Parse(fs, CultureInfo.InvariantCulture) : null,
         Defaults = DefaultsFrom(opts),
+        Voicevox = voicevox ? new VoicevoxOptions
+        {
+            EngineVersion = EngineVersion(),
+            SupportedDevices = SupportedDevices,
+            Settings = voicevoxSettings!,
+            UseGpu = useGpu,
+            StartupNotes = voicevoxNotes,
+        } : null,
     };
 }
 catch (FormatException ex)
@@ -71,25 +111,84 @@ catch (FormatException ex)
     return 1;
 }
 
-// The port opens only after the model has loaded. When another server already holds it, exit at once with the
-// code the launcher recognizes (it then starts again on a free port) instead of loading the model for nothing.
+// The port opens only after the model has loaded (or, with --voicevox, at once). When another server already holds
+// it, exit at once with the code the launcher recognizes (it then starts again on a free port) instead of loading the
+// model for nothing.
 if (!PortIsFree(options.Host, options.Port))
 {
     Console.Error.WriteLine($"error: port {options.Port} on {options.Host} is already in use.");
     return 3;
 }
 
-// --model-device / --model-precision: the names the Irodori launcher (Speech.dll) passes. The command line comes
-// before the environment (VOXCPM_DEVICE / VOXCPM_PRECISION, which PlayEngine sets from the user's choice), so a
-// --device written in the launcher's serverArgs still wins.
-string device = Args.Str(opts, "device") ?? Args.Str(opts, "model-device") ?? Env("VOXCPM_DEVICE") ?? "auto";
-string precision = Args.Str(opts, "precision") ?? Args.Str(opts, "model-precision") ?? Env("VOXCPM_PRECISION") ?? "auto";
+using var stopping = CancellationTokenSource.CreateLinkedTokenSource(parentExited.Token);
+string? vaeDevice = Opt("vae-device", "VOXCPM_VAE_DEVICE");
+string? modelPath = Opt("model-path", "VOXCPM_MODEL_PATH") ?? Args.Str(opts, "checkpoint");
+string repo = Opt("hf-model-id", "VOXCPM_HF_MODEL_ID") ?? Args.Str(opts, "hf-checkpoint") ?? VoxCpmRuntime.DefaultRepo;
+var loading = Task.Run(() => LoadAsync(stopping.Token));
 
-// The distributed server carries only the CPU build of LibTorch (libtorch-cpu\); on an NVIDIA PC the CUDA build
-// is downloaded once (%VOXCPM_CACHE%\runtime or %LOCALAPPDATA%\VoxCpm\runtime). Either way it has to be loaded
-// before the first TorchSharp call. Builds that keep LibTorch next to the exe are left alone.
-try
+// Without --voicevox the port opens once the model has loaded, as Speech.dll's launcher expects. With it the port
+// opens first and the model loads (and on first start downloads) behind it: the VOICEVOX editor gives an engine
+// about 100 s to answer GET /version and would report a failed start.
+ISpeechEngine engine;
+if (voicevox)
 {
+    engine = new PendingEngine(loading.ContinueWith(t =>
+    {
+        if (t.IsFaulted && !stopping.IsCancellationRequested) Console.Error.WriteLine($"error: the model could not be loaded: {t.Exception!.GetBaseException().Message}");
+        return (ISpeechEngine)t.GetAwaiter().GetResult();
+    }, TaskScheduler.Default), "voxcpm2", VoicevoxApi.SampleRate);
+}
+else
+{
+    try
+    {
+        engine = await loading;
+    }
+    catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+    {
+        return 0;
+    }
+    catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidDataException or NotSupportedException or HttpRequestException)
+    {
+        Console.Error.WriteLine($"error: {ex.Message}");
+        return 1;
+    }
+    if (parentExited.IsCancellationRequested) return 0;
+}
+
+var app = ServerApp.Build(options, engine);
+app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
+Console.WriteLine($"[server] VoxCPM2 C# server listening on http://{options.Host}:{options.Port} " +
+                  $"(model='{options.ModelName}', voices='{Path.GetFullPath(options.VoicesDir)}', backend={engine.Description})");
+if (voicevox) Console.WriteLine($"[voicevox] VOICEVOX ENGINE compatible API on; the model loads in the background ({(useGpu ? "GPU" : "CPU")} mode)");
+// After the load, in the background so the port is open meanwhile; a request arriving then waits (synthesis is
+// serialized): a warm-up synthesis on a GPU, then every voice's clips encoded once.
+var background = Task.Run(async () =>
+{
+    VoxCpmEngine loaded;
+    try
+    {
+        loaded = await loading;
+    }
+    catch (Exception)
+    {
+        return;   // reported above; every synthesis answers with the error
+    }
+    if (!opts.ContainsKey("no-warmup") && loaded.Runtime.Device.type == DeviceType.CUDA) Warmup(loaded);
+    ServerApp.PrepareVoices(loaded, new VoiceStore(options.VoicesDir, options.AllowNoRef), Console.WriteLine, stopping.Token);
+});
+await app.RunAsync(parentExited.Token);
+stopping.Cancel();
+await background;
+if (loading.IsCompletedSuccessfully) loading.Result.Dispose();
+return 0;
+
+// LibTorch, the checkpoint (downloaded on first use) and the model.
+async Task<VoxCpmEngine> LoadAsync(CancellationToken cancellationToken)
+{
+    // The distributed server carries only the CPU build of LibTorch (libtorch-cpu\); on an NVIDIA PC the CUDA build
+    // is downloaded once (%VOXCPM_CACHE%\runtime or %LOCALAPPDATA%\VoxCpm\runtime). Either way it has to be loaded
+    // before the first TorchSharp call. Builds that keep LibTorch next to the exe are left alone.
     int lastRuntimePercent = -1;
     string? libtorch = await VoxCpm.IO.LibTorchRuntime.Prepare(
         Args.Str(opts, "cuda-runtime-dir"),
@@ -104,24 +203,12 @@ try
             lastRuntimePercent = percent;
             Console.WriteLine($"[download] {p.File}: {percent}% ({p.Downloaded >> 20} / {total >> 20} MB)");
         }),
-        parentExited.Token);
+        cancellationToken);
     if (libtorch is not null) Console.WriteLine($"[runtime] LibTorch: {libtorch}");
-}
-catch (OperationCanceledException) when (parentExited.IsCancellationRequested)
-{
-    return 0;
-}
 
-if (Args.Str(opts, "threads") is string threads) torch.set_num_threads(int.Parse(threads, CultureInfo.InvariantCulture));
-string? vaeDevice = Opt("vae-device", "VOXCPM_VAE_DEVICE");
-string quantize = Opt("quantize", "VOXCPM_QUANTIZE") ?? "auto";
-string? modelPath = Opt("model-path", "VOXCPM_MODEL_PATH") ?? Args.Str(opts, "checkpoint");
-string repo = Opt("hf-model-id", "VOXCPM_HF_MODEL_ID") ?? Args.Str(opts, "hf-checkpoint") ?? VoxCpmRuntime.DefaultRepo;
-
-VoxCpmRuntime tts;
-try
-{
+    if (Args.Str(opts, "threads") is string threads) torch.set_num_threads(int.Parse(threads, CultureInfo.InvariantCulture));
     var watch = System.Diagnostics.Stopwatch.StartNew();
+    string dir = modelPath ?? "";
     if (modelPath is null)
     {
         Console.WriteLine($"[model] {repo} (cache: {VoxCpm.IO.HuggingFaceHub.CacheRoot})");
@@ -134,11 +221,12 @@ try
             lastPercent = percent;
             Console.WriteLine($"[download] {p.File}: {percent}% ({p.Downloaded >> 20} / {total >> 20} MB)");
         });
-        modelPath = await VoxCpm.IO.HuggingFaceHub.DownloadCheckpointAsync(repo, progress, parentExited.Token);
+        dir = await VoxCpm.IO.HuggingFaceHub.DownloadCheckpointAsync(repo, progress, cancellationToken);
     }
-    tts = VoxCpmRuntime.Load(new RuntimeOptions
+    cancellationToken.ThrowIfCancellationRequested();
+    var tts = VoxCpmRuntime.Load(new RuntimeOptions
     {
-        ModelDirectory = modelPath,
+        ModelDirectory = dir,
         Device = device,
         Precision = precision,
         VaeDevice = vaeDevice,
@@ -146,33 +234,42 @@ try
         Log = Console.WriteLine,
     });
     Console.WriteLine($"[model] loaded in {watch.Elapsed.TotalSeconds:F1} s ({tts.Device}, {tts.DType}{(tts.Int8 ? ", int8 LM weights" : "")})");
+    return new VoxCpmEngine(tts);
 }
-catch (OperationCanceledException) when (parentExited.IsCancellationRequested)
-{
-    return 0;
-}
-catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidDataException or NotSupportedException or HttpRequestException)
-{
-    Console.Error.WriteLine($"error: {ex.Message}");
-    return 1;
-}
-if (parentExited.IsCancellationRequested) return 0;
 
-using var engine = new VoxCpmEngine(tts);
-using var stopping = CancellationTokenSource.CreateLinkedTokenSource(parentExited.Token);
-var app = ServerApp.Build(options, engine);
-app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
-Console.WriteLine($"[server] VoxCPM2 C# server listening on http://{options.Host}:{options.Port} " +
-                  $"(model='{options.ModelName}', voices='{Path.GetFullPath(options.VoicesDir)}', backend={engine.Description})");
-// In the background so the port opens at once; a request arriving meanwhile waits (synthesis is serialized).
-var warmup = !opts.ContainsKey("no-warmup") && tts.Device.type == DeviceType.CUDA ? Task.Run(() => Warmup(engine)) : Task.CompletedTask;
-var prepare = warmup.ContinueWith(_ => ServerApp.PrepareVoices(engine, new VoiceStore(options.VoicesDir, options.AllowNoRef), Console.WriteLine, stopping.Token),
-    TaskScheduler.Default);
-await app.RunAsync(parentExited.Token);
-stopping.Cancel();
-await warmup;
-await prepare;
-return 0;
+// The engine's version (GET /version): the assembly's, without the source revision.
+static string EngineVersion()
+{
+    var v = typeof(ServerApp).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
+    int plus = v.IndexOf('+');
+    return plus >= 0 ? v[..plus] : v;
+}
+
+// GET /supported_devices: CUDA when an NVIDIA driver is present (the GPU mode then fetches the CUDA build of LibTorch).
+static JsonObject SupportedDevices() =>
+    new() { ["cpu"] = true, ["cuda"] = VoxCpm.IO.LibTorchRuntime.HasNvidiaDriver, ["dml"] = false };
+
+// Where the VOICEVOX engine keeps its voices and settings: %VOXCPM_CACHE%, else %LOCALAPPDATA%\VoxCpm (next to the
+// model cache), outside the engine's folder, which VOICEVOX replaces when the engine is updated.
+static string VoicevoxDataDir() =>
+    Environment.GetEnvironmentVariable("VOXCPM_CACHE") is { Length: > 0 } cache ? cache
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VoxCpm");
+
+// The voices of the VOICEVOX engine, created on first start with the preset voices shipped in the package.
+static string VoicevoxVoicesDir()
+{
+    string dir = Path.Combine(VoicevoxDataDir(), "voicevox-voices");
+    if (!Directory.Exists(dir))
+    {
+        Directory.CreateDirectory(dir);
+        string bundled = Path.Combine(AppContext.BaseDirectory, "voices");
+        if (Directory.Exists(bundled))
+        {
+            foreach (var file in Directory.GetFiles(bundled)) File.Copy(file, Path.Combine(dir, Path.GetFileName(file)), overwrite: false);
+        }
+    }
+    return dir;
+}
 
 static void Warmup(ISpeechEngine engine)
 {
@@ -230,7 +327,9 @@ internal static class Args
                                      name.wav (clone) / name.wav + name.txt (transcript: ultimate cloning) /
                                      name.json ({"style": ..., "seed": ..., "cfg_value": ..., "ref_wav": ...})
           --model-name <NAME>        VOXCPM_MODEL_NAME, default voxcpm-tts (the "model" of /v1/audio/speech)
-          --api-key <KEY>            VOXCPM_API_KEY (Bearer token for /v1/*)
+          --api-key <KEY>            VOXCPM_API_KEY (Bearer token for /v1/*, and with --voicevox its API)
+          --allowed-hosts <H,H>      VOXCPM_ALLOWED_HOSTS: host names the server answers besides IP addresses, localhost,
+                                     --host and this PC's name ("*": any). Others get 403 (DNS rebinding)
           --default-voice <ID>       VOXCPM_DEFAULT_VOICE
           --allow-no-ref-voice <B>   default true (voice "none": zero-shot)
           --chunking <B>             default true: split long input at punctuation
@@ -239,6 +338,12 @@ internal static class Args
           --log-file <PATH>          Write the log to a file (for launches without a console)
           --parent-pid <PID>         Exit when that process exits
           --no-warmup                Skip the warm-up synthesis on a GPU
+
+        VOICEVOX (see for-voicevox/README.md):
+          --voicevox                 Also serve the VOICEVOX ENGINE API (/version, /speakers, /audio_query, /synthesis ...):
+                                     the port opens at once and the model loads behind it; default port 50131; voices from
+                                     %VOXCPM_CACHE%\voicevox-voices or %LOCALAPPDATA%\VoxCpm\voicevox-voices
+          --use_gpu                  With --voicevox: VOICEVOX's GPU mode. Without it the engine stays on the CPU
 
         Speech defaults (a request or a voice's .json overrides them):
           --cfg-value <F>  --inference-timesteps <N>  --seed <N>  --style <TEXT>  --response-format wav|pcm|flac  --max-len <N>
