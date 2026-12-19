@@ -36,9 +36,11 @@ internal static class VoicevoxManifest
     /// <summary>
     /// GET /engine_manifest: the packaged manifest with its files read in and the features as booleans. With
     /// <paramref name="settingsUrl"/>, the engine's URL is the settings page, and the terms start with a link to it
-    /// (the editor has no menu item for an engine's settings; it opens both links in the browser).
+    /// (the editor has no menu item for an engine's settings; it opens both links in the browser). With
+    /// <paramref name="moraEditing"/>, the morae's pitch and lengths can be adjusted; with <paramref name="song"/>, the
+    /// engine sings (the editor asks /singers then).
     /// </summary>
-    public static JsonObject Build(string licenseDir, string? settingsUrl = null)
+    public static JsonObject Build(string licenseDir, string? settingsUrl = null, bool moraEditing = false, bool song = false)
     {
         var m = Packaged();
         var features = new JsonObject();
@@ -46,6 +48,12 @@ internal static class VoicevoxManifest
         {
             features[key] = value?["value"]?.GetValue<bool>() ?? false;
         }
+        if (moraEditing)
+        {
+            features["adjust_mora_pitch"] = true;
+            features["adjust_phoneme_length"] = true;
+        }
+        if (song) features["sing"] = true;
         return new JsonObject
         {
             ["manifest_version"] = m["manifest_version"]!.DeepClone(),
@@ -66,7 +74,7 @@ internal static class VoicevoxManifest
 
     private static string SettingsLink(string settingsUrl) => $"""
         > **[エンジンの設定を開く]({settingsUrl})**（ブラウザーで開きます）
-        > 音の品質と、GPU モードの計算の精度・メモリの使い方を変えられます。
+        > 音の品質、GPU モードの計算の精度・メモリの使い方、モーラ・音素の調整とソング（試験的）を使うかどうかを変えられます。
 
         """;
 
