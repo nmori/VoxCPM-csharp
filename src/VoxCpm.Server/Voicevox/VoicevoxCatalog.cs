@@ -7,8 +7,12 @@ namespace VoxCpm.Server.Voicevox;
 /// <summary>A VOICEVOX style: one voice of the voices folder.</summary>
 internal sealed record VoicevoxStyle(int Id, string Name, VoiceSpec Voice);
 
-/// <summary>A VOICEVOX speaker (character): one voice of the voices folder.</summary>
-internal sealed record VoicevoxSpeaker(string Uuid, string Name, VoiceSpec Voice, IReadOnlyList<VoicevoxStyle> Styles);
+/// <summary>
+/// A VOICEVOX speaker (character): one voice of the voices folder, with its talk style, and as a singer (the same
+/// character in /singers) its singing style.
+/// </summary>
+internal sealed record VoicevoxSpeaker(string Uuid, string Name, VoiceSpec Voice, IReadOnlyList<VoicevoxStyle> Styles,
+    IReadOnlyList<VoicevoxStyle> SingStyles);
 
 /// <summary>
 /// Maps the voices folder onto VOICEVOX speakers and styles. Ids are derived from the voice names, so they stay the
@@ -27,14 +31,17 @@ internal static class VoicevoxCatalog
     public static List<VoicevoxSpeaker> Build(IEnumerable<VoiceSpec> voices)
     {
         var used = new HashSet<int>();
-        var speakers = new List<VoicevoxSpeaker>();
-        foreach (var voice in voices.Where(v => !v.NoRef).OrderBy(v => v.Id, StringComparer.Ordinal))
+        var list = voices.Where(v => !v.NoRef).OrderBy(v => v.Id, StringComparer.Ordinal).ToList();
+        // The talk styles' ids first, as they were before there were singing styles (projects keep them).
+        VoicevoxStyle StyleOf(VoiceSpec voice, string kind)
         {
-            int id = StableId(voice.Id + "\0" + StyleName);
+            int id = StableId(voice.Id + "\0" + kind + StyleName);
             while (!used.Add(id)) id = (id + 1) & 0x3FFFFFFF;
-            speakers.Add(new VoicevoxSpeaker(SpeakerUuid(voice.Id), voice.Id, voice, [new VoicevoxStyle(id, StyleName, voice)]));
+            return new VoicevoxStyle(id, StyleName, voice);
         }
-        return speakers;
+        var talk = list.Select(v => StyleOf(v, "")).ToList();
+        var sing = list.Select(v => StyleOf(v, "sing\0")).ToList();
+        return list.Select((v, i) => new VoicevoxSpeaker(SpeakerUuid(v.Id), v.Id, v, [talk[i]], [sing[i]])).ToList();
     }
 
     /// <summary>A positive 30-bit id from FNV-1a (small enough for every VOICEVOX client).</summary>
@@ -53,9 +60,12 @@ internal static class VoicevoxCatalog
     /// A name-based UUID (version 5 layout) for a voice id, in this engine's own namespace: a voice of the same name
     /// in another engine is another character to VOICEVOX.
     /// </summary>
-    public static string SpeakerUuid(string voiceId)
+    public static string SpeakerUuid(string voiceId) => NameUuid("speaker/" + voiceId);
+
+    /// <summary>A name-based UUID (version 5 layout) of this engine for <paramref name="name"/>.</summary>
+    public static string NameUuid(string name)
     {
-        var hash = SHA1.HashData(Encoding.UTF8.GetBytes("voxcpm-csharp/voicevox/speaker/" + voiceId));
+        var hash = SHA1.HashData(Encoding.UTF8.GetBytes("voxcpm-csharp/voicevox/" + name));
         hash[6] = (byte)((hash[6] & 0x0F) | 0x50);
         hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
         var hex = Convert.ToHexString(hash, 0, 16).ToLowerInvariant();

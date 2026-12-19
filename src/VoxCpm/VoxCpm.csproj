@@ -15,6 +15,8 @@
     <!-- Managed TorchSharp API only. The host application chooses the native backend
          (TorchSharp-cpu / TorchSharp-cuda-windows / TorchSharp-cuda-linux). -->
     <PackageReference Include="TorchSharp" Version="0.107.0" />
+    <!-- Vectorized dot products of the pitch and time-stretch DSP (Audio/Prosody.cs, Audio/TimeStretch.cs). -->
+    <PackageReference Include="System.Numerics.Tensors" Version="10.0.1" />
   </ItemGroup>
 
   <ItemGroup>

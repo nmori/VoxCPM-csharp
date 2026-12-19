@@ -27,6 +27,8 @@
   .choice:has(input:disabled) { opacity:.5; cursor:default; }
   .choice input { margin-top:5px; }
   .choice .sub { display:block; color:var(--muted); font-size:13px; }
+  .url { margin-top:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .url input { font:inherit; padding:4px 6px; min-width:260px; }
   dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:8px 0 0; }
   dt { color:var(--muted); }
   dd { margin:0; word-break:break-all; }
@@ -46,6 +48,10 @@
     VOICEVOX の「エンジン」メニューの「再起動」（エンジンが複数あるときは「VoxCPM2 → 再起動」）で反映されます。
   </div>
   <div id="problems" class="banner" hidden></div>
+  <form id="key-box" class="banner" hidden>
+    <label for="key">エンジンが API キー（<code>--api-key</code>）付きで起動しています。設定を読み書きするには、そのキーを入れてください（このタブを閉じるまで覚えます）。</label>
+    <div class="url"><input id="key" type="password" autocomplete="off" spellcheck="false"><button type="submit">使う</button></div>
+  </form>
 
   <section>
     <h2>今の状態</h2>
@@ -87,10 +93,36 @@
     </fieldset>
   </section>
 
+  <section>
+    <h2>モーラ・音素の調整 <span class="tag">再起動で反映</span></h2>
+    <p class="hint">エディタで、モーラごとの音の高さと、子音・母音・句読点の長さを調整できるようにします。VoxCPM2 はモーラを持たないので、文を入れた時点で一度合成し、その音声から読み（モーラ）と長さ・高さを読み取ります。調整した分だけ、その音声を加工して鳴らします。</p>
+    <fieldset id="mora_editing">
+      <legend>モーラ・音素の調整</legend>
+      <label class="choice"><input type="radio" name="mora_editing" value="off"><span>使わない<span class="sub">再生のときに合成します（今までどおり）</span></span></label>
+      <label class="choice"><input type="radio" name="mora_editing" value="on"><span>使う<span class="sub">文を入れるたびに合成が走ります（CPU では 1 文に十数秒かかります）。初回に音素認識のモデル（約 120 MB）を取得します。アクセントの型の変更は、音の高さの加工で近づけるだけです。読みの認識を間違えることもあります</span></span></label>
+    </fieldset>
+  </section>
+
+  <section>
+    <h2>ソング（試験的） <span class="tag">再起動で反映</span></h2>
+    <p class="hint">エディタのソングで歌わせます。VoxCPM2 は歌えないので、歌詞を一度読み上げて、その音声を音符の長さと高さに合わせて加工します（読み上げた声を歌に直すので、本物の歌声にはなりません）。</p>
+    <fieldset id="song">
+      <legend>ソング</legend>
+      <label class="choice"><input type="radio" name="song" value="off"><span>使わない<span class="sub">ソングに VoxCPM2 の歌手は出ません</span></span></label>
+      <label class="choice"><input type="radio" name="song" value="on"><span>使う<span class="sub">ソングに各キャラクターが歌手として出ます。初回に音素認識のモデル（約 120 MB）を取得します。長くのばす音や、話し声から離れた高さは、音が荒くなります</span></span></label>
+    </fieldset>
+    <fieldset id="song_teacher">
+      <legend>VOICEVOX の歌い方</legend>
+      <label class="choice"><input type="radio" name="song_teacher" value="on"><span>使う<span class="sub">VOICEVOX ENGINE の歌い方（波音リツなど）を、トラックの「歌い方」で選べるようにします。音符の長さ・高さ・音量を VOICEVOX の歌唱モデルが作り、声は VoxCPM2 の歌手のものです。VOICEVOX を起動していないときは使えません</span></span></label>
+      <label class="choice"><input type="radio" name="song_teacher" value="off"><span>使わない<span class="sub">歌い方は VoxCPM2 の歌手だけです</span></span></label>
+      <div class="url"><label for="song_teacher_url">VOICEVOX ENGINE の URL</label><input id="song_teacher_url" type="text" spellcheck="false" placeholder="http://127.0.0.1:50021"><span class="hint">この PC の URL だけ。空にすると既定（http://127.0.0.1:50021）</span></div>
+    </fieldset>
+  </section>
+
   <div id="saved"></div>
 </main>
 <script>
-const keys = ["quality", "gpu_precision", "gpu_quantize"];
+const keys = ["quality", "gpu_precision", "gpu_quantize", "mora_editing", "song", "song_teacher"];
 const $ = id => document.getElementById(id);
 const modeName = useGpu => useGpu ? "GPU モード" : "CPU モード";
 
@@ -98,6 +130,8 @@ function show(state) {
   for (const key of keys) {
     for (const input of document.querySelectorAll(`input[name=${key}]`)) input.checked = input.value === state.settings[key];
   }
+  // Not while it is being typed in (the page refreshes every few seconds).
+  if (document.activeElement !== $("song_teacher_url")) $("song_teacher_url").value = state.settings.song_teacher_url ?? "";
   $("mode").textContent = modeName(state.use_gpu);
   $("backend").textContent = state.backend ?? "—";
   $("version").textContent = state.version ?? "—";
@@ -112,13 +146,20 @@ function show(state) {
   $("gpu-none-hint").hidden = !state.use_gpu || !!state.devices?.cuda;
 }
 
+// With --api-key the values need the key (Authorization: Bearer), kept for this tab only.
+const keyItem = "voxcpm-api-key";
+
 async function call(method, body) {
+  const headers = body ? { "Content-Type": "application/json" } : {};
+  const key = sessionStorage.getItem(keyItem);
+  if (key) headers.Authorization = `Bearer ${key}`;
   const r = await fetch("/setting/values", {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await r.json().catch(() => ({}));
+  $("key-box").hidden = r.status !== 401;
   if (!r.ok) throw new Error(json.detail ?? json.error?.message ?? `HTTP ${r.status}`);
   return json;
 }
@@ -130,28 +171,42 @@ async function load() {
     $("saved").innerHTML = "";
     const p = document.createElement("span");
     p.className = "error";
-    p.textContent = `エンジンから設定を読めませんでした（${e.message}）。VOICEVOX でエンジンが動いているか確かめてください。`;
+    p.textContent = $("key-box").hidden
+      ? `エンジンから設定を読めませんでした（${e.message}）。VOICEVOX でエンジンが動いているか確かめてください。`
+      : `エンジンから設定を読めませんでした（${e.message}）。API キーを入れてください。`;
     $("saved").append(p);
   }
 }
 
+$("key-box").addEventListener("submit", e => {
+  e.preventDefault();
+  sessionStorage.setItem(keyItem, $("key").value.trim());
+  $("key").value = "";
+  $("saved").textContent = "";
+  load();
+});
+
+async function save(key, value) {
+  $("saved").textContent = "保存しています…";
+  try {
+    show(await call("POST", { [key]: value }));
+    $("saved").textContent = `保存しました（${new Date().toLocaleTimeString()}）`;
+  } catch (err) {
+    $("saved").textContent = "";
+    const p = document.createElement("span");
+    p.className = "error";
+    p.textContent = `保存できませんでした: ${err.message}`;
+    $("saved").append(p);
+    load();
+  }
+}
+
 for (const key of keys) {
-  $(key).addEventListener("change", async e => {
-    if (e.target.name !== key) return;
-    $("saved").textContent = "保存しています…";
-    try {
-      show(await call("POST", { [key]: e.target.value }));
-      $("saved").textContent = `保存しました（${new Date().toLocaleTimeString()}）`;
-    } catch (err) {
-      $("saved").textContent = "";
-      const p = document.createElement("span");
-      p.className = "error";
-      p.textContent = `保存できませんでした: ${err.message}`;
-      $("saved").append(p);
-      load();
-    }
+  $(key).addEventListener("change", e => {
+    if (e.target.name === key) save(key, e.target.value);
   });
 }
+$("song_teacher_url").addEventListener("change", e => save("song_teacher_url", e.target.value));
 
 load();
 // The engine's state changes while the model loads.
