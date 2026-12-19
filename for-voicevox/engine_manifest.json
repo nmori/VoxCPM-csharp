@@ -3,7 +3,7 @@
     "name": "VoxCPM2",
     "brand_name": "VoxCPM2",
     "uuid": "d9f93ea5-5910-44c5-853d-963b042722cf",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "url": "https://github.com/nmori/VoxCPM-csharp",
     "command": "voxcpm-tts-server.exe --voicevox",
     "port": 50131,
