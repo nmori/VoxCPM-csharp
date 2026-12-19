@@ -66,6 +66,11 @@ string device = deviceGiven ?? "auto", precision = precisionGiven ?? "auto", qua
 // The engine's settings for VOICEVOX (its settings page, GET /setting): the quality applies to each synthesis, the
 // rest to how the model loads, here before it loads. VOICEVOX's CPU mode keeps the model on the CPU.
 VoicevoxSettingsStore? voicevoxSettings = null;
+VoicevoxUserDict? voicevoxUserDict = null;
+Task<VoxCpm.Text.Kanalizer?>? voicevoxKanalizer = null;
+Task<VoxCpm.Audio.IPhonemeRecognizer?>? voicevoxPhonemes = null;
+VoicevoxReadings? voicevoxReadings = null;
+VoicevoxTeachers? voicevoxTeachers = null;
 List<string> voicevoxNotes = [];
 if (voicevox)
 {
@@ -75,6 +80,47 @@ if (voicevox)
     (device, precision, quantize, voicevoxNotes) = (choice.Device, choice.Precision, choice.Quantize, choice.Notes);
     Console.WriteLine($"[voicevox] settings {voicevoxSettings.Running.ToJson().ToJsonString()} ({voicevoxSettings.FilePath})");
     foreach (var note in voicevoxNotes) Console.WriteLine($"[voicevox] {note}");
+    voicevoxUserDict = new(Path.Combine(VoicevoxDataDir(), "voicevox-user-dict.json"));
+    if (voicevoxUserDict.LoadError is string dictError) Console.WriteLine($"[voicevox] {dictError}");
+    // English words → katakana (kanalizer, ~4 MB, fetched once), when the editor asks for it (its default).
+    voicevoxKanalizer = Task.Run<VoxCpm.Text.Kanalizer?>(async () =>
+    {
+        try
+        {
+            string path = await VoxCpm.IO.HuggingFaceHub.DownloadAsync(VoxCpm.Text.Kanalizer.Repo, VoxCpm.Text.Kanalizer.FileName,
+                VoxCpm.Text.Kanalizer.Revision);
+            return new VoxCpm.Text.Kanalizer(path);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[voicevox] English words are read as written: the katakana model could not be loaded ({ex.GetBaseException().Message})");
+            return null;
+        }
+    });
+    // Editing morae (setting mora_editing) and singing (song): the phoneme recognizer (~120 MB, fetched once, run on
+    // the CPU), and what the sentences read as, kept next to the settings.
+    if (voicevoxSettings.Running.MoraEditingOn || voicevoxSettings.Running.SongOn)
+    {
+        voicevoxPhonemes = Task.Run<VoxCpm.Audio.IPhonemeRecognizer?>(async () =>
+        {
+            try
+            {
+                var recognizer = await PhonemeCtc.LoadAsync();
+                Console.WriteLine("[voicevox] the phoneme recognizer is ready (mora editing / song)");
+                return recognizer;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[voicevox] morae cannot be edited nor songs sung: the phoneme recognizer could not be loaded ({ex.GetBaseException().Message})");
+                return null;
+            }
+        });
+        voicevoxReadings = new(Path.Combine(VoicevoxDataDir(), "voicevox-readings.json"));
+        if (voicevoxReadings.LoadError is string readingsError) Console.WriteLine($"[voicevox] {readingsError}");
+    }
+    // VOICEVOX ENGINE's singing teachers as this engine's (the editor's 歌い方).
+    if (voicevoxSettings.Running.SongTeacherOn && VoicevoxSettings.IsLocalEngineUrl(voicevoxSettings.Running.SongTeacherUrl))
+        voicevoxTeachers = new(voicevoxSettings.Running.SongTeacherUrl, Path.Combine(VoicevoxDataDir(), "voicevox-teachers.json"));
 }
 
 ServerOptions options;
@@ -100,6 +146,11 @@ try
             EngineVersion = EngineVersion(),
             SupportedDevices = SupportedDevices,
             Settings = voicevoxSettings!,
+            UserDict = voicevoxUserDict!,
+            Kanalizer = voicevoxKanalizer,
+            Phonemes = voicevoxPhonemes,
+            Readings = voicevoxReadings ?? new(null),
+            Teachers = voicevoxTeachers,
             UseGpu = useGpu,
             StartupNotes = voicevoxNotes,
         } : null,
@@ -158,6 +209,7 @@ else
 
 var app = ServerApp.Build(options, engine);
 app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
+app.Lifetime.ApplicationStopping.Register(() => voicevoxReadings?.Save());
 Console.WriteLine($"[server] VoxCPM2 C# server listening on http://{options.Host}:{options.Port} " +
                   $"(model='{options.ModelName}', voices='{Path.GetFullPath(options.VoicesDir)}', backend={engine.Description})");
 if (voicevox) Console.WriteLine($"[voicevox] VOICEVOX ENGINE compatible API on; the model loads in the background ({(useGpu ? "GPU" : "CPU")} mode)");
