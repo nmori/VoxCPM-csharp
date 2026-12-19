@@ -616,6 +616,9 @@ public class VoicevoxExtrasTests
         Assert.Equal("今日はGoogleで検索。", Read(JsonNode.Parse(await r.Content.ReadAsStringAsync())!["accent_phrases"]));
         r = await s.Client.PostAsync($"/accent_phrases?text={Uri.EscapeDataString("Slackに投稿")}&speaker={style}", null);
         Assert.Equal("スラックに投稿", Read(JsonNode.Parse(await r.Content.ReadAsStringAsync())));
+        // A sentence without kana is not Japanese: the model reads it in its own language.
+        Assert.Equal("Hello, everyone.", Read((await AudioQuery(s, "Hello, everyone.", style))["accent_phrases"]));
+        Assert.Equal("我用Google搜索。", Read((await AudioQuery(s, "我用Google搜索。", style))["accent_phrases"]));
 
         // A word of the user dictionary keeps its reading.
         await s.Client.PostAsync("/user_dict_word?surface=Google&pronunciation=ゴーグル&accent_type=1", null);
