@@ -22,6 +22,15 @@ public sealed class VoicevoxOptions
     /// <summary>The engine's settings (GET /setting; kept in memory only unless a file is given).</summary>
     public VoicevoxSettingsStore Settings { get; init; } = new(null);
 
+    /// <summary>The user dictionary (kept in memory only unless a file is given).</summary>
+    public VoicevoxUserDict UserDict { get; init; } = new(null);
+
+    /// <summary>
+    /// The English-to-katakana model (manifest: apply_katakana_english), loading in the background at start-up; null
+    /// (or a null result: it could not be fetched) leaves English words as they are.
+    /// </summary>
+    public Task<VoxCpm.Text.Kanalizer?>? Kanalizer { get; init; }
+
     /// <summary>
     /// The phoneme recognizer for editing morae and singing (settings mora_editing / song on), loading in the
     /// background at start-up; null (or a null result: it could not be loaded) leaves the morae as they are without it.
@@ -70,11 +79,11 @@ internal sealed record RenderJob
 
 /// <summary>
 /// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk and, with the setting song on,
-/// singing (no morphing, user dictionary or library management), on top of the same engine and voices folder as
-/// /v1/audio/speech:
+/// singing (no morphing), on top of the same engine and voices folder as /v1/audio/speech:
 /// <list type="bullet">
 /// <item>each voice of the voices folder with reference audio is a speaker with one style;</item>
-/// <item>/audio_query carries the sentence in its accent phrases (see <see cref="VoicevoxText"/>);</item>
+/// <item>/audio_query carries the sentence in its accent phrases (see <see cref="VoicevoxText"/>), with the user
+///   dictionary's readings and English words in katakana put in;</item>
 /// <item>/synthesis reads it back, synthesizes it and applies pitchScale, intonationScale, the question rise, the
 ///   pauses and speedScale (see <see cref="VoicevoxProsody"/>: VoxCPM2 speaks at its own pace and pitch, and the
 ///   settings are applied to the finished speech), volumeScale, the leading and trailing silence,
@@ -83,7 +92,8 @@ internal sealed record RenderJob
 ///   per-mora pitch and lengths are applied (see <see cref="VoicevoxMoraMode"/>); off, the model having no morae, the
 ///   manifest says they cannot be adjusted, so the editor greys them out;</item>
 /// <item>with the setting song on, every speaker is also a singer: the score's lyrics are said, and the speech is fitted
-///   to the notes (see <see cref="VoicevoxSong"/>).</item>
+///   to the notes (see <see cref="VoicevoxSong"/>);</item>
+/// <item>voice libraries (.vvlib) put voices in the voices folder (see <see cref="VoicevoxLibraries"/>).</item>
 /// </list>
 /// </summary>
 internal static class VoicevoxApi
@@ -136,6 +146,19 @@ internal static class VoicevoxApi
     public static void Map(WebApplication app, ServerOptions o, VoicevoxOptions vv, VoiceStore voices, ISpeechEngine engine)
     {
         static IResult Detail(int status, string message) => Results.Json(new JsonObject { ["detail"] = message }, statusCode: status);
+
+        // The request's JSON, or null when it is not JSON (answered as a body of the wrong shape: 422).
+        static async Task<JsonNode?> JsonBody(Stream body)
+        {
+            try
+            {
+                return await JsonNode.ParseAsync(body);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return null;
+            }
+        }
 
         List<VoicevoxSpeaker> Speakers() => VoicevoxCatalog.Build(voices.List(out _));
 
@@ -193,10 +216,23 @@ internal static class VoicevoxApi
 
         app.MapGet("/speakers", () => Results.Json(new JsonArray(Speakers().Select(s => (JsonNode)SpeakerJson(s)).ToArray())));
 
-        JsonObject SpeakerInfoJson(VoicevoxSpeaker speaker, IReadOnlyList<VoicevoxStyle> styles)
+        // resource_format=url (manifest: return_resource_url): the pictures and samples as /_resources/<sha256> URLs,
+        // which the editor loads itself, instead of base64 in the answer.
+        var resources = new VoicevoxResources();
+        static string ResourceBase(HttpRequest r) => $"{r.Scheme}://{r.Host}/_resources/";
+        static bool BadFormat(HttpRequest r, out string? format)
         {
-            string picture = Convert.ToBase64String(Picture(voices.DirectoryPath, speaker.Voice));
-            var samples = new JsonArray(VoiceSamples(speaker.Voice).Select(x => (JsonNode)x).ToArray());
+            format = r.Query["resource_format"].ToString();
+            return format is not ("" or "base64" or "url");
+        }
+
+        // The pictures and samples in base64, or with resourceBase as URLs under it.
+        JsonObject SpeakerInfoJson(VoicevoxSpeaker speaker, string? resourceBase, IReadOnlyList<VoicevoxStyle> styles)
+        {
+            string picture = resourceBase is not null ? resourceBase + resources.AddPicture(voices.DirectoryPath, speaker.Voice)
+                : Convert.ToBase64String(Picture(voices.DirectoryPath, speaker.Voice));
+            var samples = new JsonArray((resourceBase is not null ? resources.AddSamples(speaker.Voice).Select(h => resourceBase + h) : VoiceSamples(speaker.Voice))
+                .Select(x => (JsonNode)x).ToArray());
             return new JsonObject
             {
                 ["policy"] = Policy(speaker.Voice),
@@ -216,7 +252,15 @@ internal static class VoicevoxApi
             string uuid = r.Query["speaker_uuid"].ToString();
             var speaker = Speakers().FirstOrDefault(s => s.Uuid.Equals(uuid, StringComparison.OrdinalIgnoreCase));
             if (speaker is null) return Detail(404, $"該当する話者が見つかりません: {uuid}");
-            return Results.Json(SpeakerInfoJson(speaker, speaker.Styles));
+            if (BadFormat(r, out var format)) return Detail(422, "resource_format は base64 か url を指定してください。");
+            return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null, speaker.Styles));
+        });
+
+        app.MapGet("/_resources/{hash}", (string hash, HttpContext ctx) =>
+        {
+            if (resources.Get(hash) is not { } res) return Detail(404, "該当するリソースが見つかりません。");
+            ctx.Response.Headers.CacheControl = "max-age=2592000";
+            return Results.File(res.Bytes, res.ContentType);
         });
 
         // Singing (setting song; manifest: sing): every speaker is a singer too, with a singing style. Off, an empty
@@ -247,12 +291,14 @@ internal static class VoicevoxApi
         app.MapGet("/singer_info", (HttpRequest r) =>
         {
             string uuid = r.Query["speaker_uuid"].ToString();
+            if (BadFormat(r, out var format)) return Detail(422, "resource_format は base64 か url を指定してください。");
             var speaker = songMode is null ? null : Speakers().FirstOrDefault(s => s.Uuid.Equals(uuid, StringComparison.OrdinalIgnoreCase));
-            if (speaker is not null) return Results.Json(SpeakerInfoJson(speaker, speaker.SingStyles));
+            if (speaker is not null) return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null, speaker.SingStyles));
             if (teachers?.FindSpeaker(uuid) is { } teacher)
             {
                 // A generated icon: the character's own pictures are VOICEVOX's, not this engine's to hand out.
-                string picture = Convert.ToBase64String(PngImage.VoiceIcon((uint)VoicevoxCatalog.StableId(teacher.SpeakerUuid) * 2654435761u));
+                var icon = PngImage.VoiceIcon((uint)VoicevoxCatalog.StableId(teacher.SpeakerUuid) * 2654435761u);
+                string picture = format == "url" ? ResourceBase(r) + resources.Add(icon, "image/png") : Convert.ToBase64String(icon);
                 return Results.Json(new JsonObject
                 {
                     ["policy"] = teachers.Policy(teacher),
@@ -297,11 +343,29 @@ internal static class VoicevoxApi
             return Results.Json(engine is not PendingEngine pending || pending.IsReady);
         });
 
+        // The text as the model should read it: the user dictionary's readings, then (enable_katakana_english,
+        // VOICEVOX ENGINE's default: on) English words in katakana, read so in Japanese rather than as English (VoxCPM2
+        // reads English as English; the editor's switch chooses). The model loads at start-up; a query that comes before
+        // it is ready waits a little for it. The readings may not lengthen the text past what synthesis takes: that is
+        // refused (422) here, before any accent phrase is built from it.
+        async Task<(string Text, IResult? Error)> Reading(HttpRequest r, string text)
+        {
+            if (vv.UserDict.Apply(text, ServerApp.MaxInputChars) is not { } read)
+                return ("", Detail(422, $"ユーザー辞書の読みに置き換えると、文章が {ServerApp.MaxInputChars} 文字を超えます。"));
+            text = read;
+            bool english = !r.Query["enable_katakana_english"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
+            if (!english || vv.Kanalizer is not { } loading || !text.Any(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= 'Ａ' and <= 'Ｚ' or >= 'ａ' and <= 'ｚ'))
+                return (text, null);
+            await Task.WhenAny(loading, Task.Delay(TimeSpan.FromSeconds(10)));
+            return (loading.IsCompletedSuccessfully && loading.Result is { } kanalizer ? VoxCpm.Text.KatakanaEnglish.Apply(text, kanalizer) : text, null);
+        }
+
         app.MapPost("/audio_query", async (HttpContext ctx) =>
         {
             var r = ctx.Request;
             if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
-            string reading = r.Query["text"].ToString();
+            var (reading, tooLong) = await Reading(r, r.Query["text"].ToString());
+            if (tooLong is not null) return tooLong;
             var (read, error) = await MoraPhrases(ctx, style, reading);
             if (error is not null) return error;
             var phrases = read ?? VoicevoxText.ToAccentPhrases(reading);
@@ -335,8 +399,10 @@ internal static class VoicevoxApi
                     : Detail(400, $"読みを解釈できませんでした（カタカナと ' / 、 _ ？ で書いてください）: {text}");
             }
             if (isKana) return Results.Json(VoicevoxText.ToAccentPhrases(text, true));
-            var (read, error) = await MoraPhrases(ctx, style, text);
-            return error ?? Results.Json(read ?? VoicevoxText.ToAccentPhrases(text));
+            var (reading, tooLong) = await Reading(r, text);
+            if (tooLong is not null) return tooLong;
+            var (read, error) = await MoraPhrases(ctx, style, reading);
+            return error ?? Results.Json(read ?? VoicevoxText.ToAccentPhrases(reading));
         });
 
         // The morae's lengths and pitch as the speech of their sentence measures them (mora editing; otherwise the
@@ -403,7 +469,7 @@ internal static class VoicevoxApi
         app.MapPost("/multi_synthesis", async (HttpContext ctx) =>
         {
             if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
-            if (await JsonNode.ParseAsync(ctx.Request.Body) is not JsonArray queries) return Detail(422, "AudioQuery のリストを送ってください。");
+            if (await JsonBody(ctx.Request.Body) is not JsonArray queries) return Detail(422, "AudioQuery のリストを送ってください。");
             if (queries.Count > MaxMultiSynthesis) return Detail(422, $"一度に合成できる AudioQuery は {MaxMultiSynthesis} 個までです。");
             using var zip = new MemoryStream();
             using (var archive = new ZipArchive(zip, ZipArchiveMode.Create, leaveOpen: true))
@@ -423,15 +489,16 @@ internal static class VoicevoxApi
 
         app.MapPost("/connect_waves", async (HttpRequest r) =>
         {
-            if (await JsonNode.ParseAsync(r.Body) is not JsonArray waves || waves.Count == 0) return Detail(422, "WAV (base64) のリストを送ってください。");
+            if (await JsonBody(r.Body) is not JsonArray waves || waves.Count == 0) return Detail(422, "WAV (base64) のリストを送ってください。");
             AudioData? first = null;
             var channels = new List<List<float>>();
             foreach (var node in waves)
             {
                 AudioData audio;
+                if (node is not JsonValue value || !value.TryGetValue<string>(out var base64)) return Detail(422, "WAV (base64) のリストを送ってください。");
                 try
                 {
-                    audio = WavFile.Read(new MemoryStream(Convert.FromBase64String(node!.GetValue<string>())));
+                    audio = WavFile.Read(new MemoryStream(Convert.FromBase64String(base64)));
                 }
                 catch (Exception ex) when (ex is FormatException or InvalidDataException or InvalidOperationException or EndOfStreamException or NotSupportedException)
                 {
@@ -457,11 +524,88 @@ internal static class VoicevoxApi
 
         // Features VOICEVOX ENGINE has and this engine does not (manifest: off): answers that keep clients going.
         app.MapGet("/presets", () => Results.Json(new JsonArray()));
-        app.MapGet("/user_dict", () => Results.Json(new JsonObject()));
-        app.MapPost("/import_user_dict", () => Results.NoContent());
+        MapUserDict(app, vv.UserDict, o);
+
+        // Voice libraries (manifest: manage_library), as voice packs for the voices folder (see VoicevoxLibraries).
+        var packaged = VoicevoxManifest.Packaged();
+        var libraries = new VoicevoxLibraries(voices.DirectoryPath, (string)packaged["uuid"]!, (string)packaged["name"]!);
+        static IResult LibraryError(VoicevoxLibraryException e) => Detail(e.Status, e.Message);
+
+        // No download list: a library is sent to /install_library by whoever has it.
+        app.MapGet("/downloadable_libraries", () => Results.Json(new JsonArray()));
+
+        app.MapGet("/installed_libraries", (HttpRequest r) =>
+        {
+            var speakers = Speakers();
+            var answer = new JsonObject();
+            foreach (var library in libraries.List())
+            {
+                var ids = library.VoiceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                answer[library.Uuid] = new JsonObject
+                {
+                    ["name"] = library.Name,
+                    ["uuid"] = library.Uuid,
+                    ["version"] = library.Version,
+                    ["download_url"] = "",
+                    ["bytes"] = library.Bytes,
+                    ["speakers"] = new JsonArray(speakers.Where(s => ids.Contains(s.Voice.Id)).Select(s => (JsonNode)new JsonObject
+                    {
+                        ["speaker"] = SpeakerJson(s),
+                        ["speaker_info"] = SpeakerInfoJson(s, ResourceBase(r), s.Styles),
+                    }).ToArray()),
+                    ["uninstallable"] = true,
+                };
+            }
+            return Results.Json(answer);
+        });
+
+        app.MapPost("/install_library/{uuid}", async (string uuid, HttpContext ctx) =>
+        {
+            if (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+                limit.MaxRequestBodySize = VoicevoxLibraries.MaxBytes;
+            // The ZIP is read from a file: it needs seeking, and may be large.
+            string temp = Path.Combine(Path.GetTempPath(), $"voxcpm-vvlib-{Guid.NewGuid():N}.zip");
+            try
+            {
+                await using var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose);
+                await ctx.Request.Body.CopyToAsync(file, ctx.RequestAborted);
+                file.Position = 0;
+                var library = await Task.Run(() => libraries.Install(uuid, file));
+                o.Log($"[voicevox] installed the voice library '{library.Name}' {library.Version} ({string.Join(", ", library.VoiceIds)})");
+                return Results.NoContent();
+            }
+            catch (VoicevoxLibraryException e)
+            {
+                return LibraryError(e);
+            }
+            catch (Microsoft.AspNetCore.Http.BadHttpRequestException e)
+            {
+                return Detail(e.StatusCode, $"音声ライブラリ {uuid} を受け取れませんでした: {e.Message}");
+            }
+            catch (IOException e)
+            {
+                return Detail(500, $"音声ライブラリ {uuid} をインストールできませんでした: {e.Message}");
+            }
+        });
+
+        app.MapPost("/uninstall_library/{uuid}", (string uuid) =>
+        {
+            try
+            {
+                libraries.Uninstall(uuid);
+                return Results.NoContent();
+            }
+            catch (VoicevoxLibraryException e)
+            {
+                return LibraryError(e);
+            }
+        });
+
+        // Morphing is not offered (manifest: off): VoxCPM2 continues a reference clip, and has no speaker condition
+        // that two voices could be blended in. No pair of styles morphs.
         app.MapPost("/morphable_targets", async (HttpRequest r) =>
         {
-            if (await JsonNode.ParseAsync(r.Body) is not JsonArray ids) return Detail(422, "スタイル ID のリストを送ってください。");
+            if (await JsonBody(r.Body) is not JsonArray ids) return Detail(422, "スタイル ID のリストを送ってください。");
             var all = Speakers().SelectMany(s => s.Styles).Select(s => s.Id).ToList();
             return Results.Json(new JsonArray(ids.Select(_ =>
             {
@@ -619,9 +763,20 @@ internal static class VoicevoxApi
         }
 
         // What the speech of a job is: its text, said by which voice (the style, and the request: steps, seed and the
-        // voice's options).
-        static string SpeechKey(RenderJob job) =>
-            string.Join("\n", job.Style.Id, job.Request is { } req ? (req with { Text = "" }).ToString() : "", job.Text);
+        // voice's options). The voice is its clips as they are now (path, size and time written) too: a voice replaced
+        // under the same id (an upload, a library's new version) keeps its style id but says the text anew.
+        static string SpeechKey(RenderJob job)
+        {
+            static string File(string? path)
+            {
+                if (path is null) return "";
+                var f = new FileInfo(path);
+                return f.Exists ? $"{f.FullName}:{f.Length}:{f.LastWriteTimeUtc.Ticks}" : path;
+            }
+            var req = job.Request;
+            return string.Join("\n", job.Style.Id, req is null ? "" : (req with { Text = "" }).ToString(),
+                req is null ? "" : $"{File(req.RefWav)}|{File(req.PromptWav)}", job.Text);
+        }
 
         // Mora editing and singing: the speech of the job's text, kept from /audio_query or /mora_data (or made and
         // kept now).
@@ -1020,6 +1175,98 @@ internal static class VoicevoxApi
         });
     }
 
+    /// <summary>
+    /// The user dictionary API. The editor calls it on every engine whatever the manifest says: it imports the merged
+    /// dictionary at start-up and sends each change of a word to all of them.
+    /// </summary>
+    private static void MapUserDict(WebApplication app, VoicevoxUserDict dict, ServerOptions o)
+    {
+        static IResult Fail(int status, string message) => Results.Json(new JsonObject { ["detail"] = message }, statusCode: status);
+
+        // surface, pronunciation, accent_type, word_type, priority (query); the error to answer, or null.
+        static IResult? Word(HttpRequest r, out (string Surface, string Pronunciation, int Accent, string? Type, int? Priority) word)
+        {
+            word = default;
+            string surface = r.Query["surface"].ToString(), pronunciation = r.Query["pronunciation"].ToString();
+            if (surface.Length == 0 || pronunciation.Length == 0) return Fail(422, "surface と pronunciation を指定してください。");
+            if (!int.TryParse(r.Query["accent_type"], NumberStyles.Integer, CultureInfo.InvariantCulture, out int accent))
+                return Fail(422, "accent_type を整数で指定してください。");
+            int? priority = null;
+            if (r.Query["priority"].ToString() is { Length: > 0 } p)
+            {
+                if (!int.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value)) return Fail(422, "priority を整数で指定してください。");
+                priority = value;
+            }
+            string? type = r.Query["word_type"].ToString() is { Length: > 0 } t ? t : null;
+            word = (surface, pronunciation, accent, type, priority);
+            return null;
+        }
+
+        IResult Run(Func<IResult> action)
+        {
+            try
+            {
+                return action();
+            }
+            catch (ArgumentException ex)
+            {
+                return Fail(422, ex.Message);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                o.Log($"[voicevox] user dictionary could not be saved: {ex.Message}");
+                return Fail(500, $"ユーザー辞書を保存できませんでした: {ex.Message}");
+            }
+        }
+
+        app.MapGet("/user_dict", () => Results.Json(dict.Read()));
+        app.MapPost("/user_dict_word", (HttpRequest r) =>
+        {
+            if (Word(r, out var w) is { } error) return error;
+            return Run(() => Results.Json(dict.Add(w.Surface, w.Pronunciation, w.Accent, w.Type, w.Priority)));
+        });
+        app.MapPut("/user_dict_word/{id}", (string id, HttpRequest r) =>
+        {
+            if (Word(r, out var w) is { } error) return error;
+            return Run(() => dict.Rewrite(id, w.Surface, w.Pronunciation, w.Accent, w.Type, w.Priority)
+                ? Results.NoContent() : Fail(422, "UUIDに該当するワードが見つかりませんでした"));
+        });
+        app.MapDelete("/user_dict_word/{id}", (string id) =>
+            Run(() => dict.Delete(id) ? Results.NoContent() : Fail(422, "IDに該当するワードが見つかりませんでした")));
+        app.MapPost("/import_user_dict", async (HttpRequest r) =>
+        {
+            JsonObject? words;
+            try
+            {
+                words = await JsonNode.ParseAsync(r.Body) as JsonObject;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                words = null;
+            }
+            if (words is null) return Fail(422, "辞書（UUID → 単語）を JSON のオブジェクトで送ってください。");
+            bool overwrite = r.Query["override"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
+            return Run(() =>
+            {
+                dict.Import(words, overwrite);
+                return Results.NoContent();
+            });
+        });
+    }
+
+    /// <summary>Mono samples as 16-bit PCM of <paramref name="channels"/> equal channels (no header).</summary>
+    private static byte[] Pcm16(float[] mono, int channels)
+    {
+        if (channels == 1) return WavFile.ToPcm16Bytes(mono);
+        var buf = new byte[mono.Length * 2 * channels];
+        for (int i = 0; i < mono.Length; i++)
+        {
+            short v = WavFile.ToPcm16(mono[i]);
+            for (int c = 0; c < channels; c++) System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan((i * channels + c) * 2), v);
+        }
+        return buf;
+    }
+
     private static byte[] Wav(float[][] channels, int sampleRate)
     {
         using var m = new MemoryStream();
@@ -1045,21 +1292,22 @@ internal static class VoicevoxApi
     }
 
     /// <summary>The voice's reference clip as the sample to listen to (when it is a WAV of at most 3 MB).</summary>
-    private static IEnumerable<string> VoiceSamples(VoiceSpec voice)
+    internal static byte[]? VoiceSample(VoiceSpec voice)
     {
         var wav = voice.RefWav ?? voice.PromptWav;
-        if (wav is null || !File.Exists(wav) || new FileInfo(wav).Length > 3 * 1024 * 1024) yield break;
-        byte[] bytes;
+        if (wav is null || !File.Exists(wav) || new FileInfo(wav).Length > 3 * 1024 * 1024) return null;
         try
         {
-            bytes = File.ReadAllBytes(wav);
+            return File.ReadAllBytes(wav);
         }
         catch (IOException)
         {
-            yield break;
+            return null;
         }
-        yield return Convert.ToBase64String(bytes);
     }
+
+    private static IEnumerable<string> VoiceSamples(VoiceSpec voice) =>
+        VoiceSample(voice) is { } bytes ? [Convert.ToBase64String(bytes)] : [];
 
     private static string Policy(VoiceSpec voice)
     {

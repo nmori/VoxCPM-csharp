@@ -109,11 +109,26 @@ VOICEVOX と同じ式で加工して当てます（Irodori-TTS-csharp の VOICEV
 | 疑問文の語尾上げ（`enable_interrogative_upspeak`） | 「？」で終わる句の終わり 0.15 秒（÷ 話速）の音高を、VOICEVOX と同じく ln F0 で +0.3 まで上げます（VoxCPM2 がもう上げているときも足します）。エディタでは「設定 → オプション → 実験的機能」 |
 | モーラごとの音高・音素の長さ（設定で「使う」にしたとき） | 文を入れた時点で一度合成し、その音声から読み（モーラ）と子音・母音の長さ・音高を読み取って返します。調整した分だけ、その音声を加工して鳴らします（下記） |
 | 歌唱（設定で「使う」にしたとき。試験的） | 歌詞をいったん読み上げ、その音声を音符の長さ・高さに合わせて加工して歌わせます（下記） |
+| ユーザー辞書 | 単語の表記を読み（カタカナ）に置き換えてから合成します。アクセント型と品詞は保存しますが、読み上げには使いません |
+| 未知の英単語をカタカナ読みに変換 | 文中の英単語をカタカナにしてから合成します（`enable_katakana_english`、エディタの既定はオン）。大文字だけの語（`AI`、`NHK`）は 1 文字ずつ（エーアイ）、ほかは VOICEVOX の [kanalizer](https://github.com/VOICEVOX/kanalizer) のモデルで（`voice` → ボイス）。VoxCPM2 は英単語を英語の発音で読めるので、英語らしく読ませたいときはエディタでオフにしてください（「設定 → オプション」） |
+| キャラクター情報のリソースを URL で返す | 立ち絵・サンプル音声を `/_resources/<sha256>` の URL で返します |
+| 音声ライブラリの管理 | 声のセットを入れる・外す（下記） |
 | 音量・前後の無音・サンプリングレート・ステレオ | 従来どおり |
 
 - 音高・抑揚・無音・語尾上げ・話速の調整は合成した音声を後から加工するので、大きく動かすほど音が不自然になります
 - どれも既定の値（話速 1、音高 0、抑揚 1、`pauseLength` なし・`pauseLengthScale` 1、語尾上げは「？」がないとき）では音声に手を加えません
-- モーフィング・ユーザー辞書・英単語のカタカナ読み・音声ライブラリの管理・ストリーミング合成は対応していません（マニフェストで「なし」）
+- ユーザー辞書は `%LOCALAPPDATA%\VoxCpm\voicevox-user-dict.json`（`VOXCPM_CACHE` があればその下）に保存します。エディタは起動時に
+  自分の辞書をすべてのエンジンに写すので、エディタの「辞書 → 読み方＆アクセント辞書」で登録した単語がそのまま効きます
+  （起動時に読めない単語があったときは、その単語だけを外して起動し、元のファイルを `voicevox-user-dict.json.bak` に残します）
+- kanalizer のモデル（約 4.4 MB、MIT License）は初回の起動時に Hugging Face（`VOICEVOX/kanalizer-model` の決まった版）から取得します。
+  取得できないときは英単語をそのまま渡します
+
+対応していないもの（マニフェストで「なし」）:
+
+- **モーフィング**: VoxCPM2 は参照音声の続きとして話す作りで、2 つの声を比で混ぜられる「声の条件」を持ちません
+- **ストリーミング合成**（音声を作りながら再生）: VOICEVOX のエディタは、WAV の頭に書かれた長さの分だけ音声を読みます。
+  VoxCPM2 は話し終えるまで長さが決まらないので、作り始めた時点で正しい長さを書けません（エディタの再生と書き出しは、
+  `/synthesis` で作り終えた音声を受け取ります）
 
 ## モーラ・音素の調整（設定で「使う」にしたとき）
 
@@ -175,6 +190,48 @@ VOICEVOX の歌唱モデルが作り、声は VoxCPM2 の歌手のままです�
 - 音量は VOICEVOX の値の 0.07 を、このエンジンの 1（読み上げたままの大きさ）にします
 - アイコンはこのエンジンが作ったものです。キャラクターの利用規約は、VOICEVOX ENGINE から取り寄せて、歌い方の利用規約に載せます
 
+## 音声ライブラリ（`.vvlib`）
+
+声のファイルをまとめた ZIP を、`POST /install_library/<UUID>` に送ると声フォルダに入り、`POST /uninstall_library/<UUID>` で外れます。
+入れた声は、エディタでは「エンジン → VoxCPM2 → 再起動」のあとに話者一覧に出ます。
+
+```text
+my-voices.vvlib（ZIP）
+  vvlib_manifest.json    下記
+  mio.wav                声（参照音声。ファイル名が話者名）
+  mio.txt                その WAV の読み上げ文（任意。あると ultimate cloning）
+  mio.json               その声の設定（任意。style・cfg_value など。声フォルダの .json と同じ）
+  mio.png                その声のアイコンと立ち絵（任意）
+```
+
+```json
+{
+  "manifest_version": "0.15.0",
+  "name": "ライブラリの名前",
+  "version": "1.0.0",
+  "uuid": "送り先の URL と同じ UUID",
+  "brand_name": "VoxCPM2",
+  "engine_name": "VoxCPM2",
+  "engine_uuid": "d9f93ea5-5910-44c5-853d-963b042722cf"
+}
+```
+
+```powershell
+curl.exe -X POST --data-binary "@my-voices.vvlib" http://127.0.0.1:50131/install_library/<UUID>
+curl.exe http://127.0.0.1:50131/installed_libraries
+curl.exe -X POST http://127.0.0.1:50131/uninstall_library/<UUID>
+```
+
+- ファイルはフォルダーに入れず ZIP の一番上に置きます。使えるのは `.wav`・`.txt`・`.json`・`.png` だけで、WAV が 1 つは要ります
+- 声フォルダにある声と同じ名前の声は入れられません（`.txt` や `.json` だけでも、その声の読み上げ文や設定が変わってしまうため）。
+  ほかのライブラリの声とも同じです
+- `.json` の `ref_wav`・`prompt_wav` には、同じライブラリに入っている WAV のファイル名だけを書けます
+  （パスを書けると、PC の中の任意の WAV を声にでき、サンプル音声として渡せてしまうため）
+- 同じ UUID の新しい版を送ると、前の版のファイルを置き換えます。何を入れたかは声フォルダの `.libraries\<UUID>.json` に記録し、
+  外すときはその分だけを消します。ライブラリが入れたのではないファイルは、置き換えも削除もしません
+- VOICEVOX ENGINE と違い、ダウンロード一覧（`/downloadable_libraries`）は空です。ライブラリは持っている人が送ります
+- 1 つのライブラリは展開して 1 GiB までです
+
 ## 仕組み（API の対応）
 
 VOICEVOX のエディタが呼ぶ API のうち、トーク（読み上げ）に要るものを `--voicevox` で足しています（`VoicevoxApi.cs`）。
@@ -191,7 +248,10 @@ VOICEVOX のエディタが呼ぶ API のうち、トーク（読み上げ）に
 | `GET /setting`・`GET` / `POST /setting/values` | このエンジンの設定画面と、その値（上記。VOICEVOX ENGINE の `/setting` とは中身が違います） |
 | `GET /singers`・`/singer_info` | ソングを使うときは、すべての話者（スタイルは歌唱用、`type` は `sing`）と、VOICEVOX の歌い方（`singing_teacher`）。使わないときは空 |
 | `POST /sing_frame_audio_query`・`/sing_frame_f0`・`/sing_frame_volume`・`/frame_synthesis` | ソングを使うときの歌唱（上記）。VOICEVOX の歌い方のスタイルは VOICEVOX ENGINE に取り次ぎます。使わないときは 404 |
-| `GET /presets`・`/user_dict`、`POST /import_user_dict`・`/morphable_targets`・`/validate_kana` | 対応していない機能。空の答えを返します |
+| `GET /user_dict`、`POST /user_dict_word`・`/import_user_dict`、`PUT` / `DELETE /user_dict_word/<UUID>` | ユーザー辞書 |
+| `GET /downloadable_libraries`・`/installed_libraries`、`POST /install_library/<UUID>`・`/uninstall_library/<UUID>` | 音声ライブラリ（ダウンロード一覧は空） |
+| `GET /_resources/<sha256>` | `/speaker_info`・`/singer_info` を `resource_format=url` で呼んだときの立ち絵・サンプル音声 |
+| `GET /presets`、`POST /morphable_targets`・`/validate_kana` | 対応していない機能。空の答え（モーフィングはどの組も不可）を返します |
 
 - **文の受け渡し**: VoxCPM2 は文から直接音声を作り、アクセントやモーラを持ちません。そこで `audio_query` の
   アクセント句は「句読点で区切った文の各文字」をモーラの文字として持たせ、`synthesis` で文字をつなぎ直して元の文に戻します。
@@ -241,7 +301,8 @@ open("out.wav", "wb").write(wav)
 - 利用規約: [engine_manifest_assets/terms_of_service.md](engine_manifest_assets/terms_of_service.md)（VOICEVOX の「ヘルプ → VoxCPM2 → 利用規約」にも出ます）
 - 同梱物のライセンスは VVPP の `license\`（`dependency_licenses.json` として VOICEVOX にも表示）。VVPP のために足したもの
   （マニフェスト・アイコン・説明・設定画面）は VoxCPM-csharp と同じ Apache License 2.0 です。モーラ・音素の調整とソングのために
-  ONNX Runtime（MIT License）を同梱し、音素認識のモデル（Apache License 2.0）は使うときに取得します
+  ONNX Runtime（MIT License）を同梱し、音素認識のモデル（Apache License 2.0）は使うときに取得します。英単語のカタカナ読みは
+  kanalizer（VOICEVOX、MIT License）の推論部分の移植で、そのモデル（MIT License）は初回に取得します
 - `src/VoxCpm.Server/Voicevox/` と `src/VoxCpm/Audio/` の音高・伸縮の処理は Irodori-TTS-csharp（MIT License）の VOICEVOX 互換部分に由来します（[NOTICE](../NOTICE)）
 - モデルの利用条件は openbmb/VoxCPM2 のモデルカード（Apache License 2.0）に従ってください
 - 他人の声を本人の許可なく参照音声に使わないでください

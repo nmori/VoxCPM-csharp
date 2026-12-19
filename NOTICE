@@ -13,12 +13,13 @@ MIT License. Files derived from it carry a "Derived from Irodori-TTS-csharp"
 header:
   src/VoxCpm/Audio/*, src/VoxCpm/IO/*,
   src/VoxCpm/Text/BpeTokenizer.cs, src/VoxCpm/Text/ISubwordTokenizer.cs,
-  src/VoxCpm/Text/TokenizerNormalizers.cs,
+  src/VoxCpm/Text/TokenizerNormalizers.cs, src/VoxCpm/Text/Kanalizer.cs,
   src/VoxCpm.Server/AudioFormats.cs, src/VoxCpm.Server/Program.cs,
   src/VoxCpm.Server/ServerApp.cs, src/VoxCpm.Server/SpeechChunker.cs,
   src/VoxCpm.Server/SpeechOptions.cs, src/VoxCpm.Server/VoiceStore.cs,
   src/VoxCpm.Server/Voicevox/* (the VOICEVOX ENGINE compatible API, its
-  settings page, the prosody, mora editing, singing and phoneme recognition),
+  settings page, the prosody, mora editing, singing, phoneme recognition, user
+  dictionary and voice libraries),
   tests/VoxCpm.Server.Tests/VoicevoxApiTests.cs,
   tests/VoxCpm.Server.Tests/VoicevoxSettingsTests.cs,
   tests/VoxCpm.Server.Tests/MoraAlignmentTests.cs,
@@ -26,6 +27,8 @@ header:
   tests/VoxCpm.Server.Tests/VoicevoxSongTests.cs,
   tests/VoxCpm.Server.Tests/VoicevoxTeacherTests.cs,
   tests/VoxCpm.Server.Tests/PhonemeCtcTests.cs,
+  tests/VoxCpm.Server.Tests/VoicevoxExtrasTests.cs,
+  tests/VoxCpm.Tests/KanalizerTests.cs, tests/VoxCpm.Tests/WavFileTests.cs,
   tests/VoxCpm.Tests/ProsodyTests.cs, tests/VoxCpm.Tests/TimeStretchTests.cs,
   for-voicevox/build-vvpp.ps1
 
@@ -61,3 +64,8 @@ turned on.
 
 Runtime dependencies: TorchSharp (MIT), libtorch (BSD-3-Clause and others),
 ONNX Runtime (MIT), System.Numerics.Tensors (MIT).
+
+src/VoxCpm/Text/Kanalizer.cs ports the inference of kanalizer
+(https://github.com/VOICEVOX/kanalizer, MIT License, Copyright VOICEVOX); its
+model (VOICEVOX/kanalizer-model, MIT License) is downloaded at run time in the
+VOICEVOX mode.

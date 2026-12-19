@@ -41,6 +41,10 @@ SkiaSharp.dll / libSkiaSharp.dll
 Google.Protobuf.dll
     Protocol Buffers 3.21.9              BSD-3-Clause         Google.Protobuf_BSD-3-Clause.txt
 
+VoxCpm.dll / voxcpm-tts-server.dll の英単語のカタカナ読み
+    kanalizer（VOICEVOX）の推論部分の移植  MIT License          kanalizer_MIT.txt
+    https://github.com/VOICEVOX/kanalizer
+
 Microsoft.ML.OnnxRuntime.dll / onnxruntime.dll / onnxruntime_providers_shared.dll
     ONNX Runtime 1.30.0                  MIT License          OnnxRuntime_MIT.txt
     https://github.com/microsoft/onnxruntime
@@ -58,6 +62,8 @@ ICSharpCode.SharpZipLib.dll
 この配布物に含まれず、使うときにダウンロードするもの
     モデルとトークナイザー（openbmb/VoxCPM2。Hugging Face から %LOCALAPPDATA%\VoxCpm\hf または %VOXCPM_CACHE% へ）
         Apache License 2.0（OpenBMB）。https://huggingface.co/openbmb/VoxCPM2
+    VOICEVOX/kanalizer-model（VOICEVOX 版で英単語をカタカナ読みにするモデル、約 4 MB）
+        MIT License（kanalizer_MIT.txt）
     mikasa0231/japanese-hubert-base-phoneme-ctc-v4-onnx（VOICEVOX 版でモーラ・音素の調整かソングを使うにしたときの音素認識のモデル、約 120 MB）
         Apache License 2.0（japanese-hubert-phoneme-ctc_Apache-2.0.txt）。元のモデル: prj-beatrice/japanese-hubert-base-phoneme-ctc-v4、
         rinna/japanese-hubert-base（Copyright rinna Co., Ltd., Apache License 2.0）
