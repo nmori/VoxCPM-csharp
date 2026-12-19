@@ -147,6 +147,13 @@ internal static class VoicevoxApi
     {
         static IResult Detail(int status, string message) => Results.Json(new JsonObject { ["detail"] = message }, statusCode: status);
 
+        // Whether a sentence is Japanese: it has kana (hiragana, katakana, ー, half-width katakana).
+        static bool HasKana(string text) => text.Any(c => c is >= '\u3041' and <= '\u30FF' or >= '\uFF66' and <= '\uFF9F');
+
+        // Whether a sentence may be Japanese: kana or kanji (a line of kanji only, 本日休業, is Japanese too).
+        static bool HasJapanese(string text) => HasKana(text)
+            || text.Any(c => c is >= '\u3400' and <= '\u4DBF' or >= '\u4E00' and <= '\u9FFF' or >= '\uF900' and <= '\uFAFF' or '々' or '〆');
+
         // The request's JSON, or null when it is not JSON (answered as a body of the wrong shape: 422).
         static async Task<JsonNode?> JsonBody(Stream body)
         {
@@ -344,17 +351,20 @@ internal static class VoicevoxApi
         });
 
         // The text as the model should read it: the user dictionary's readings, then (enable_katakana_english,
-        // VOICEVOX ENGINE's default: on) English words in katakana, read so in Japanese rather than as English (VoxCPM2
-        // reads English as English; the editor's switch chooses). The model loads at start-up; a query that comes before
-        // it is ready waits a little for it. The readings may not lengthen the text past what synthesis takes: that is
-        // refused (422) here, before any accent phrase is built from it.
+        // VOICEVOX ENGINE's default: on) the English words of a Japanese sentence in katakana, read so in Japanese
+        // rather than as English (the editor's switch chooses). A sentence without kana (English, Chinese ...) is left
+        // as it is: VoxCPM2 reads it in its own language, which katakana would turn into Japanese. The model loads at
+        // start-up; a query that comes before it is ready waits a little for it. The readings may not lengthen the text
+        // past what synthesis takes: that is refused (422) here, before any accent phrase is built from it.
         async Task<(string Text, IResult? Error)> Reading(HttpRequest r, string text)
         {
+            bool japanese = HasKana(text);
             if (vv.UserDict.Apply(text, ServerApp.MaxInputChars) is not { } read)
                 return ("", Detail(422, $"ユーザー辞書の読みに置き換えると、文章が {ServerApp.MaxInputChars} 文字を超えます。"));
             text = read;
             bool english = !r.Query["enable_katakana_english"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
-            if (!english || vv.Kanalizer is not { } loading || !text.Any(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= 'Ａ' and <= 'Ｚ' or >= 'ａ' and <= 'ｚ'))
+            if (!english || !japanese || vv.Kanalizer is not { } loading
+                || !text.Any(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= 'Ａ' and <= 'Ｚ' or >= 'ａ' and <= 'ｚ'))
                 return (text, null);
             await Task.WhenAny(loading, Task.Delay(TimeSpan.FromSeconds(10)));
             return (loading.IsCompletedSuccessfully && loading.Result is { } kanalizer ? VoxCpm.Text.KatakanaEnglish.Apply(text, kanalizer) : text, null);
@@ -437,10 +447,12 @@ internal static class VoicevoxApi
         app.MapPost("/mora_pitch", (Delegate)((HttpContext ctx) => MoraData(ctx, false, true)));
 
         // Mora editing: the accent phrases of a sentence as the model says it (synthesized now and kept for
-        // /synthesis), with the lengths and pitch it measures. Null phrases (and no error): not editing morae.
+        // /synthesis), with the lengths and pitch it measures. Null phrases (and no error): not editing morae, nor for a
+        // sentence in another language (no kana or kanji: English, Korean ...), which the Japanese phoneme recognizer
+        // would hear as kana that are not what was said; its morae are its characters, said as written.
         async Task<(JsonArray? Phrases, IResult? Error)> MoraPhrases(HttpContext ctx, VoicevoxStyle style, string reading)
         {
-            if (moraMode is null || string.IsNullOrWhiteSpace(reading)) return (null, null);
+            if (moraMode is null || string.IsNullOrWhiteSpace(reading) || !HasJapanese(reading)) return (null, null);
             var (job, error) = await Plan(ctx, style, new JsonObject(), reading);
             if (job is null) return (null, error);
             if (job.Recognizer is not { } recognizer || job.Request is null) return (null, null);

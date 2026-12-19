@@ -259,6 +259,21 @@ public class VoicevoxMoraTests
         Assert.Equal(wav.Samples[0].Length, (await Synthesis(s, query, style)).Samples[0].Length);
     }
 
+    [Theory]
+    [InlineData("Hello, everyone.")]
+    [InlineData("안녕하세요.")]
+    public async Task ASentenceInAnotherLanguage_IsNotReadAsKana_AndIsSaidAsWritten(string text)
+    {
+        // The Japanese recognizer would hear kana in it (here コンニチワ): not asked.
+        await using var s = await Start(Konnichiwa());
+        int style = await Style(s);
+        var query = await AudioQuery(s, text, style);
+        Assert.Empty(s.Engine.Requests);
+        Assert.Equal(text, VoicevoxText.FromAccentPhrases(query["accent_phrases"]));
+        await Synthesis(s, query, style);
+        Assert.Equal(text, Assert.Single(s.Engine.Requests).Text);
+    }
+
     [Fact]
     public async Task WithoutTheRecognizer_TheMoraeAreTheCharacters()
     {
